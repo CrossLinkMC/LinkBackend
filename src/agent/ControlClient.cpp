@@ -35,6 +35,18 @@ bool writeAll(LinkSocket socket, std::string const& data) {
     return true;
 }
 
+/// True when a recv failed only because SO_RCVTIMEO elapsed. The reader loop uses
+/// that as its wake-up to send a heartbeat: the gateway is silent between pings,
+/// so an indefinitely blocking recv would strand the heartbeat and the channel
+/// would be dropped as stale.
+bool isReceiveTimeout() noexcept {
+#ifdef _WIN32
+    return ::WSAGetLastError() == WSAETIMEDOUT;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
 } // namespace
 
 ControlClient::ControlClient(ClientConfig config) : mConfig(std::move(config)) {}
@@ -106,6 +118,13 @@ void ControlClient::run() {
             std::lock_guard lock{mSendMutex};
             mSocket = socket;
         }
+#ifdef _WIN32
+        const DWORD receiveTimeoutMs = 1000;
+        (void)::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&receiveTimeoutMs), sizeof(receiveTimeoutMs));
+#else
+        timeval receiveTimeout{1, 0};
+        (void)::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, sizeof(receiveTimeout));
+#endif
         if (!handshake(socket, error)) {
             closeLinkSocket(socket);
             {
@@ -164,6 +183,7 @@ bool ControlClient::handshake(LinkSocket socket, std::string& error) {
     char chunk[8192];
     while (std::chrono::steady_clock::now() < deadline) {
         const auto received = ::recv(socket, chunk, sizeof(chunk), 0);
+        if (received < 0 && isReceiveTimeout()) continue;
         if (received <= 0) {
             error = "the gateway closed the connection during the handshake";
             return false;
@@ -213,7 +233,12 @@ void ControlClient::readLoop(LinkSocket socket) {
         }
 
         const auto received = ::recv(socket, chunk, sizeof(chunk), 0);
-        if (received <= 0) return;
+        if (received < 0) {
+            // A timeout is the heartbeat wake-up, not an error.
+            if (isReceiveTimeout()) continue;
+            return;
+        }
+        if (received == 0) return;
         buffer.append(chunk, static_cast<std::size_t>(received));
 
         while (true) {

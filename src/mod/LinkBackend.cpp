@@ -14,12 +14,11 @@
 #include <mc/network/ConnectionRequest.h>
 #include <mc/network/ServerNetworkHandler.h>
 #include <mc/network/packet/LoginPacket.h>
-#include <mc/server/DedicatedServer.h>
-#include <mc/server/PropertiesSettings.h>
 #include <mc/world/actor/player/Player.h>
 
 #include <filesystem>
 #include <format>
+#include <fstream>
 
 namespace link_backend {
 namespace {
@@ -40,6 +39,30 @@ std::string carrierXuid(std::string const& value, std::string_view xuidPrefix, s
     if (startsWith(value, "MeshGate-XUID:")) return value.substr(14);
     if (startsWith(value, "meshgate:xuid:")) return value.substr(14);
     return {};
+}
+
+/// The gateway has to be the only thing streaming world data. A client generating
+/// its own terrain builds it for a world it is about to leave, which shows up as
+/// artifacts right after a handoff.
+///
+/// Read from the properties file instead of hooking the server: the symbol that
+/// carries this setting moves between BDS versions, and a missing symbol would
+/// stop the whole mod from loading.
+bool clientSideChunkGenEnabled() {
+    for (const auto* name : {"server.properties", "server_properties.txt"}) {
+        std::ifstream input{name};
+        if (!input) continue;
+        std::string line;
+        while (std::getline(input, line)) {
+            if (line.rfind("client-side-chunk-generation-enabled", 0) != 0) continue;
+            const auto equals = line.find('=');
+            if (equals == std::string::npos) continue;
+            auto value = line.substr(equals + 1);
+            while (!value.empty() && (value.back() == '\r' || value.back() == ' ')) value.pop_back();
+            return value == "true";
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -178,6 +201,12 @@ bool LinkBackendMod::load() {
 
 bool LinkBackendMod::enable() {
     auto& self = getSelf();
+    if (clientSideChunkGenEnabled()) {
+        self.getLogger().warn(
+            "client-side-chunk-generation-enabled is true; set it to false in server.properties, otherwise clients "
+            "generate terrain for a world they are about to leave"
+        );
+    }
     mClient->onConnectionChange([this](bool connected) {
         auto& logger = getSelf().getLogger();
         if (connected) {
@@ -267,21 +296,6 @@ LL_AUTO_TYPE_INSTANCE_HOOK(
     auto normalized = connectionRequest;
     normalized.mAuthenticationType = PlayerAuthenticationType::Full;
     return origin(source, normalized, enriched);
-}
-
-/// A gateway-fronted server must not let clients generate chunks: the client would
-/// build terrain for a world it is about to leave.
-LL_AUTO_TYPE_INSTANCE_HOOK(
-    LinkBackendClientSideGenHook,
-    HookPriority::Normal,
-    DedicatedServer,
-    &DedicatedServer::initializeHttp,
-    void,
-    PropertiesSettings const& properties
-) {
-    auto& settings = const_cast<PropertiesSettings&>(properties);
-    settings.mClientSideGenerationEnabled = false;
-    return origin(settings);
 }
 
 LL_REGISTER_MOD(link_backend::LinkBackendMod, link_backend::LinkBackendMod::getInstance())
