@@ -9,7 +9,7 @@ option("target_type")
     set_values("server", "client")
 option_end()
 
-add_requires("levilamina 26.32.2")
+add_requires("levilamina 26.60.9")
 add_requires("nlohmann_json v3.12.0")
 
 add_requires("levibuildscript")
@@ -41,7 +41,7 @@ target("LinkBackend")
         set_toolchains("clang-cl")
     end
     add_packages("levilamina", "nlohmann_json")
-    add_links("ws2_32")
+    add_links("ws2_32", "bcrypt")
     set_kind("shared")
     set_languages("c++20")
     set_symbols("debug")

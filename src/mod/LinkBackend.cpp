@@ -2,6 +2,7 @@
 
 #include <ll/api/command/CommandHandle.h>
 #include <ll/api/command/CommandRegistrar.h>
+#include <ll/api/command/SoftEnum.h>
 #include <ll/api/memory/Hook.h>
 #include <ll/api/mod/RegisterHelper.h>
 #include <ll/api/service/Bedrock.h>
@@ -14,13 +15,37 @@
 #include <mc/network/ConnectionRequest.h>
 #include <mc/network/ServerNetworkHandler.h>
 #include <mc/network/packet/LoginPacket.h>
+#include <mc/server/commands/CommandOrigin.h>
+#include <mc/server/commands/CommandOutput.h>
+#include <mc/server/commands/CommandPermissionLevel.h>
+#include <mc/server/commands/CommandSelector.h>
 #include <mc/world/actor/player/Player.h>
 
+#include <windows.h>
+#include <bcrypt.h>
+
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
 
 namespace link_backend {
+
+/// Tag type for the transfer target. It carries no enumerators of its own: the
+/// gateway reports which servers exist, and those become the soft enum's values,
+/// so the command always offers exactly the reachable backends.
+enum class CrossLinkServer {};
+
+/// `/cltransfer <player selector> <server tag>` — the entry point for a handoff.
+/// The gateway plugin only listens on the control channel, so without a command
+/// like this nothing on the BDS side can start one. A named namespace on purpose:
+/// the command reflection needs a type with linkage.
+struct TransferParams {
+    CommandSelector<Player>                player;
+    ll::command::SoftEnum<CrossLinkServer> target;
+};
+
 namespace {
 
 /// The default `AgentConfig` writes this into config.json; it is compared against
@@ -39,6 +64,37 @@ std::string carrierXuid(std::string const& value, std::string_view xuidPrefix, s
     if (startsWith(value, "MeshGate-XUID:")) return value.substr(14);
     if (startsWith(value, "meshgate:xuid:")) return value.substr(14);
     return {};
+}
+
+/// Mojang's offline UUID for an XUID: MD5 of a fixed prefix plus the decimal id,
+/// with the version and variant nibbles forced to UUID v3. BDS exported this as
+/// makePlayerUUIDForXUID until 26.60 dropped it, so it is computed here — the
+/// gateway derives the same value, and the two must agree or player data forks.
+[[nodiscard]] mce::UUID uuidFromXuid(std::string const& xuid) {
+    const std::string input = "pocket-auth-1-xuid:" + xuid;
+    std::array<unsigned char, 16> digest{};
+
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_MD5_ALGORITHM, nullptr, 0) == 0) {
+        if (BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+            BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<char*>(input.data())), static_cast<ULONG>(input.size()), 0);
+            BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
+            BCryptDestroyHash(hash);
+        }
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+    }
+
+    digest[6] = static_cast<unsigned char>((digest[6] & 0x0FU) | 0x30U);
+    digest[8] = static_cast<unsigned char>((digest[8] & 0x3FU) | 0x80U);
+
+    std::uint64_t high = 0;
+    std::uint64_t low = 0;
+    for (std::size_t index = 0; index < 8; ++index) {
+        high = (high << 8U) | digest[index];
+        low = (low << 8U) | digest[index + 8];
+    }
+    return mce::UUID{high, low};
 }
 
 /// The gateway has to be the only thing streaming world data. A client generating
@@ -63,6 +119,22 @@ bool clientSideChunkGenEnabled() {
         }
     }
     return false;
+}
+
+/// The gateway reports the reachable backends in its hello ack; mirror them into
+/// the command's tag so the offered values are always the real topology.
+void refreshTransferTargets(LinkBackendMod& mod) {
+    std::vector<std::string> servers;
+    const auto info = mod.gatewayInfo();
+    if (const auto found = info.find("servers"); found != info.end() && found->is_array()) {
+        for (auto const& entry : *found) {
+            if (entry.is_string()) servers.push_back(entry.get<std::string>());
+        }
+    }
+    ll::command::CommandRegistrar::getServerInstance().setSoftEnumValues(
+        ll::command::enum_name_v<CrossLinkServer>,
+        servers
+    );
 }
 
 } // namespace
@@ -217,16 +289,70 @@ bool LinkBackendMod::enable() {
                 info.value("gameVersion", std::string{"?"}),
                 info.value("transport", std::string{"?"})
             );
+            refreshTransferTargets(*this);
         } else {
             logger.warn("lost the CrossLink control connection, retrying every {}s", mClientConfig.reconnectSeconds);
         }
     });
     mClient->start();
+
+    mHandoff = std::make_unique<HandoffAgent>(*this);
+    mHandoff->registerAll();
+
+    auto& registrar = ll::command::CommandRegistrar::getServerInstance();
+    auto& command = registrar.getOrCreateCommand(
+        "cltransfer",
+        "Transfer players to another CrossLink backend",
+        ::CommandPermissionLevel::GameDirectors
+    );
+    command.overload<TransferParams>()
+        .required("player")
+        .required("target")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, TransferParams const& params) {
+            auto& mod = LinkBackendMod::getInstance();
+            const std::string target = params.target;
+            // A handoff to the server a player already occupies is never valid.
+            if (target == mod.serverId()) {
+                output.error("players are already on '{}'", target);
+                return;
+            }
+            const auto selected = params.player.results(origin);
+            if (selected.empty()) {
+                output.error("no players matched the selector");
+                return;
+            }
+            std::size_t requested = 0;
+            for (auto* player : selected) {
+                if (player == nullptr) continue;
+                const std::string name = player->getNameTag();
+                std::string xuid = player->getXuid();
+                if (xuid.empty()) mod.xuidOf(name, xuid);
+                // Async on purpose: a blocking request would stall the server
+                // thread for the whole agent timeout, once per selected player.
+                mod.requestTransferAsync(
+                    xuid,
+                    name,
+                    target,
+                    [name, target](bool ok, Json const&, std::string const& error) {
+                        auto& logger = LinkBackendMod::getInstance().getSelf().getLogger();
+                        if (ok) {
+                            logger.info("transfer of '{}' to '{}' accepted by the gateway", name, target);
+                        } else {
+                            logger.warn("transfer of '{}' to '{}' failed: {}", name, target, error);
+                        }
+                    }
+                );
+                ++requested;
+            }
+            output.success("requested transfer of {} player(s) to '{}'", requested, target);
+        });
+
     self.getLogger().info("enabled");
     return true;
 }
 
 bool LinkBackendMod::disable() {
+    mHandoff.reset();
     if (mClient) mClient->stop();
     getSelf().getLogger().info("disabled");
     return true;
@@ -256,7 +382,7 @@ bool injectIdentity(ConnectionRequest const& request, PlayerAuthenticationInfo& 
     info.XboxLiveName = request.getThirdPartyName();
     info.PlayFabId = request.getPlatformOnlineId();
     info.PublicKey = {};
-    info.AuthenticatedUuid = makePlayerUUIDForXUID(deviceXuid);
+    info.AuthenticatedUuid = link_backend::uuidFromXuid(deviceXuid);
     mod.rememberIdentity(deviceXuid, request.getThirdPartyName());
     return true;
 }

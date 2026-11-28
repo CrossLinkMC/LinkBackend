@@ -2,6 +2,7 @@
 
 #include "agent/ControlClient.h"
 #include "api/LinkBackendApi.h"
+#include "mod/Handoff.h"
 
 #include <ll/api/Config.h>
 #include <ll/api/mod/NativeMod.h>
@@ -66,6 +67,7 @@ public:
     ClientConfig                  mClientConfig;
     AgentConfig                   mConfig;
     std::unique_ptr<ControlClient> mClient;
+    std::unique_ptr<HandoffAgent>  mHandoff;
     mutable std::recursive_mutex  mIdentityMutex;
     std::unordered_map<std::string, std::string> mNameToXuid;
     std::unordered_map<std::string, std::string> mXuidToName;
