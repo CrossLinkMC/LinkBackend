@@ -1,0 +1,13 @@
+{
+    "version": 1,
+    "gatewayHost": "127.0.0.1",
+    "gatewayPort": 31920,
+    "token": "replace-with-the-same-token-as-crosslink",
+    "serverId": "lobby",
+    "heartbeatSeconds": 15,
+    "requestTimeoutSeconds": 10,
+    "reconnectSeconds": 5,
+    "xuidCarrierPrefix": "CrossLink-XUID:",
+    "deviceCarrierPrefix": "crosslink:xuid:",
+    "logLevel": "info"
+}

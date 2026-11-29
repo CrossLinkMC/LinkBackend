@@ -5,8 +5,12 @@
 #include <ll/api/service/Bedrock.h>
 #include <ll/api/thread/ServerThreadExecutor.h>
 
+#include <mc/deps/ecs/gamerefs_entity/EntityContext.h>
+#include <mc/entity/components/PlayerLoadingScreenComponent.h>
+#include <mc/network/MinecraftPackets.h>
 #include <mc/network/ServerNetworkHandler.h>
 #include <mc/network/connection/DisconnectFailReason.h>
+#include <mc/network/packet/ServerboundLoadingScreenPacket.h>
 #include <mc/server/commands/PlayerPermissionLevel.h>
 #include <mc/world/actor/player/AbilitiesIndex.h>
 #include <mc/world/actor/player/LayeredAbilities.h>
@@ -59,21 +63,25 @@ constexpr std::array<AbilitiesIndex, 6> kInteractionAbilities{
 /// runs on the reader thread. The state is shared so a timed-out wait cannot leave
 /// the task writing into a dead frame.
 template <typename Fn>
-[[nodiscard]] bool runOnServerThread(Fn&& fn) {
+[[nodiscard]] bool runOnServerThread(Fn&& fn, std::chrono::milliseconds delay = {}) {
     struct State {
         std::mutex              mutex;
         std::condition_variable ready;
         bool                    done{};
     };
     auto state = std::make_shared<State>();
-    ll::thread::ServerThreadExecutor::getDefault().execute([state, fn = std::forward<Fn>(fn)]() mutable {
+    auto task = [state, fn = std::forward<Fn>(fn)]() mutable {
         fn();
         {
             std::lock_guard lock{state->mutex};
             state->done = true;
         }
         state->ready.notify_all();
-    });
+    };
+    const auto& executor = ll::thread::ServerThreadExecutor::getDefault();
+    std::shared_ptr<ll::data::CancellableCallback> scheduled;
+    if (delay.count() == 0) executor.execute(std::move(task));
+    else scheduled = executor.executeAfter(std::move(task), delay);
     std::unique_lock lock{state->mutex};
     return state->ready.wait_for(lock, std::chrono::seconds(5), [&] { return state->done; });
 }
@@ -193,6 +201,21 @@ Json HandoffAgent::onCommit(Json const& payload) {
     const auto xuid = payload.value("xuid", std::string{});
     const auto name = payload.value("playerName", std::string{});
 
+    const bool loadingEnded = runOnServerThread([xuid, name] {
+        auto* player = findPlayer(xuid, name);
+        const auto handler = ll::service::getServerNetworkHandler();
+        if (!player || !handler) return;
+        auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::ServerboundLoadingScreenPacket);
+        auto& end = static_cast<ServerboundLoadingScreenPacket&>(*packet);
+        end.mSenderSubId = player->getClientSubId();
+        end.mServerboundLoadingScreenPacketType = ServerboundLoadingScreenPacketType::EndLoadingScreen;
+        if (const auto loading = player->getEntityContext().tryGetComponent<PlayerLoadingScreenComponent>()) {
+            end.mLoadingScreenId = loading->mLoadingScreenId;
+        }
+        handler->handle(player->getNetworkIdentifier(), end);
+    });
+    if (!loadingEnded) return refused("the server thread did not finish target loading in time");
+
     struct Outcome {
         bool found{};
         int permission{};
@@ -200,45 +223,56 @@ Json HandoffAgent::onCommit(Json const& payload) {
         std::string before;
         std::string after;
         bool rebuilt{};
+        bool loadingRestricted{};
     };
     auto outcome = std::make_shared<Outcome>();
-    const bool ran = runOnServerThread([xuid, name, outcome] {
-        auto* player = findPlayer(xuid, name);
-        if (player == nullptr) return;
-        outcome->found = true;
-        auto& abilities = player->getAbilities();
-        const auto permission = abilities.mPermissions->mPlayerPermissions;
-        outcome->permission = static_cast<int>(permission);
-        outcome->gameType = static_cast<int>(player->getPlayerGameType());
-        const auto interactionBits = [&abilities] {
-            std::string bits;
-            for (const auto ability : kInteractionAbilities) bits.push_back(abilities.getBool(ability) ? '1' : '0');
-            return bits;
-        };
-        outcome->before = interactionBits();
-        bool frozenBase = true;
-        for (const auto index : kInteractionAbilities) {
-            const auto& ability = abilities.getAbility(AbilitiesLayer::Base, index);
-            frozenBase = frozenBase && ability.mType == Ability::Type::Bool && !ability.mValue->mBoolVal;
-        }
-        // Old releases wrote temporary freezes into Base. Rebuild those six
-        // entries from BDS's own preset, not from a stale effective-value snapshot.
-        if (frozenBase && outcome->before == "000000"
-            && (permission == PlayerPermissionLevel::Member || permission == PlayerPermissionLevel::Operator)) {
-            LayeredAbilities defaults;
-            defaults.setPlayerPermissions(permission);
-            for (const auto layer : {AbilitiesLayer::Base, AbilitiesLayer::CustomCache}) {
-                for (const auto index : kInteractionAbilities) {
-                    abilities.getAbility(layer, index) = defaults.getAbility(layer, index);
+    bool ran = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        ran = runOnServerThread([xuid, name, outcome] {
+            auto* player = findPlayer(xuid, name);
+            outcome->found = player != nullptr;
+            if (!player) return;
+            auto& abilities = player->getAbilities();
+            outcome->loadingRestricted = false;
+            for (const auto index : kInteractionAbilities) {
+                const auto& ability = abilities.getAbility(AbilitiesLayer::LoadingScreen, index);
+                if (ability.mType == Ability::Type::Bool && !ability.mValue->mBoolVal) {
+                    outcome->loadingRestricted = true;
                 }
             }
-            outcome->rebuilt = true;
-        }
-        outcome->after = interactionBits();
-        if (auto level = ll::service::getLevel()) level->sendAllPlayerAbilities(*player);
-        player->sendInventory(true);
-    });
+            if (outcome->loadingRestricted) return;
+            const auto permission = abilities.mPermissions->mPlayerPermissions;
+            outcome->permission = static_cast<int>(permission);
+            outcome->gameType = static_cast<int>(player->getPlayerGameType());
+            const auto interactionBits = [&abilities] {
+                std::string bits;
+                for (const auto ability : kInteractionAbilities) bits.push_back(abilities.getBool(ability) ? '1' : '0');
+                return bits;
+            };
+            outcome->before = interactionBits();
+            bool frozenBase = true;
+            for (const auto index : kInteractionAbilities) {
+                const auto& ability = abilities.getAbility(AbilitiesLayer::Base, index);
+                frozenBase = frozenBase && ability.mType == Ability::Type::Bool && !ability.mValue->mBoolVal;
+            }
+            // Old releases persisted temporary freezes in the Base layer.
+            if (frozenBase && outcome->before == "000000"
+                && (permission == PlayerPermissionLevel::Member || permission == PlayerPermissionLevel::Operator)) {
+                for (const auto index : kInteractionAbilities) {
+                    abilities.getAbility(AbilitiesLayer::Base, index).mValue->mBoolVal = true;
+                    auto& cached = abilities.getAbility(AbilitiesLayer::CustomCache, index);
+                    if (cached.mType == Ability::Type::Bool) cached.mValue->mBoolVal = true;
+                }
+                outcome->rebuilt = interactionBits() != outcome->before;
+            }
+            outcome->after = interactionBits();
+            if (auto level = ll::service::getLevel()) level->sendAllPlayerAbilities(*player);
+            player->sendInventory(true);
+        }, std::chrono::milliseconds{100});
+        if (!ran || !outcome->found || !outcome->loadingRestricted) break;
+    }
     if (!ran || !outcome->found) return refused("could not synchronize target player abilities");
+    if (outcome->loadingRestricted) return refused("the target player is still restricted by its loading screen");
 
     {
         std::lock_guard lock{mMutex};
